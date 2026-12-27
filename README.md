@@ -121,10 +121,17 @@ Mihomo under GPL-3.0 and MetaCubeXD under MIT, in addition to the licenses of
 the official Alpine base image and its packages. See
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
-## Dependency updates
+## Dependency updates and automated releases
 
 Dependabot checks GitHub Actions dependencies weekly. A separate workflow
 enables squash auto-merge for Dependabot pull requests only after the CI
-workflow succeeds. Mihomo and Alpine image version/digest pins are kept
-together in `versions.env`; update those inputs as a unit so reproducible builds
-do not end up with a changed tag and a stale digest.
+workflow succeeds.
+
+The `Auto Release` workflow runs weekly (and via manual `workflow_dispatch`) to
+check Mihomo, MetaCubeXD, and Alpine `3.22` updates via
+`scripts/update-versions.sh`. When updates are detected (or when a release is
+triggered manually), it runs the full validation suite (`scripts/validate-all.sh`),
+commits the updated `versions.env` and `README.md` to `main`, creates the next
+SemVer patch tag (or the requested `version`), publishes the multi-architecture
+image to GHCR, and creates a GitHub Release. Manual `v*` tag pushes remain
+supported by `Release`.

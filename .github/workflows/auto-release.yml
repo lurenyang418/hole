@@ -1,0 +1,103 @@
+name: Auto Release
+
+on:
+  schedule:
+    # Weekly on Monday at 03:00 UTC (11:00 CST)
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional release tag (e.g. v0.2.0). Leave empty to auto-increment patch version.
+        required: false
+        type: string
+      force_release:
+        description: Force a release even when no upstream version changes are detected
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.decide.outputs.should_release }}
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Check upstream versions
+        id: upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/update-versions.sh
+
+      - name: Decide whether to release
+        id: decide
+        shell: bash
+        run: |
+          set -euo pipefail
+          changed="${{ steps.upstream.outputs.changed }}"
+          force="${{ inputs.force_release || false }}"
+          requested="${{ inputs.version || '' }}"
+
+          if [[ "${changed}" == "true" || "${force}" == "true" || -n "${requested}" ]]; then
+            echo "should_release=true" >> "${GITHUB_OUTPUT}"
+            echo "Proceeding with validation and release (changed=${changed}, force=${force}, requested=${requested:-auto})."
+          else
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            echo "No upstream updates detected; skipping release."
+          fi
+
+      - name: Validate updated build before committing
+        if: steps.decide.outputs.should_release == 'true'
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}:auto-validate-${{ github.run_id }}
+          SOURCE_URL: https://github.com/${{ github.repository }}
+          PROJECT_VERSION: auto-validate
+        run: ./scripts/validate-all.sh "${IMAGE}"
+
+      - name: Commit updates and push release tag
+        id: tag
+        if: steps.decide.outputs.should_release == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          next_tag=$(./scripts/next-version.sh "${{ inputs.version || '' }}")
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [[ -n "$(git status --porcelain versions.env README.md)" ]]; then
+            git add versions.env README.md
+            git commit -m "chore(deps): update upstream versions (${{ steps.upstream.outputs.summary }})"
+            git push origin HEAD:main
+          fi
+
+          git tag -a "${next_tag}" -m "Release ${next_tag}"
+          git push origin "${next_tag}"
+
+          echo "tag=${next_tag}" >> "${GITHUB_OUTPUT}"
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+    permissions:
+      contents: write
+      packages: write

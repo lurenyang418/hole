@@ -4,23 +4,29 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_call:
+    inputs:
+      tag:
+        description: Release Git tag (e.g. v0.1.1)
+        required: true
+        type: string
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     env:
-      IMAGE: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       SOURCE_URL: https://github.com/${{ github.repository }}
-      PROJECT_VERSION: ${{ github.ref_name }}
-      VCS_REF: ${{ github.sha }}
       PLATFORMS: linux/amd64,linux/arm64
       PUSH: '1'
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
@@ -31,18 +37,86 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Generate image metadata
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=ref,event=tag
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+      - name: Compute image tags
+        id: tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo_lc="${GITHUB_REPOSITORY,,}"
+          image_base="ghcr.io/${repo_lc}"
+          tag="${RELEASE_TAG}"
+
+          tags=("${image_base}:${tag}")
+          if [[ "${tag}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            major="${BASH_REMATCH[1]}"
+            minor="${BASH_REMATCH[2]}"
+            patch="${BASH_REMATCH[3]}"
+            tags+=(
+              "${image_base}:${major}.${minor}.${patch}"
+              "${image_base}:${major}.${minor}"
+              "${image_base}:latest"
+            )
+          elif [[ "${tag}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-(.+)$ ]]; then
+            major="${BASH_REMATCH[1]}"
+            minor="${BASH_REMATCH[2]}"
+            patch="${BASH_REMATCH[3]}"
+            pre="${BASH_REMATCH[4]}"
+            tags+=("${image_base}:${major}.${minor}.${patch}-${pre}")
+          fi
+
+          vcs_ref=$(git rev-parse HEAD)
+          {
+            echo "image=${image_base}:${tag}"
+            echo "vcs_ref=${vcs_ref}"
+            echo "tags<<EOF"
+            printf '%s\n' "${tags[@]}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Publish multi-architecture image
         env:
-          TAGS: ${{ steps.meta.outputs.tags }}
+          IMAGE: ${{ steps.tags.outputs.image }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+          PROJECT_VERSION: ${{ env.RELEASE_TAG }}
+          VCS_REF: ${{ steps.tags.outputs.vcs_ref }}
         run: ./scripts/build.sh
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "GitHub Release ${RELEASE_TAG} already exists; skipping."
+            exit 0
+          fi
+
+          # shellcheck disable=SC1091
+          source versions.env
+          repo_lc="${GITHUB_REPOSITORY,,}"
+          version_no_v="${RELEASE_TAG#v}"
+
+          notes=$(printf '%s\n' \
+            "## Upstream versions" \
+            "- Mihomo: \`${MIHOMO_VERSION}\` (\`${MIHOMO_IMAGE_DIGEST}\`)" \
+            "- MetaCubeXD: \`${METACUBEXD_VERSION}\`" \
+            "- Alpine base digest: \`${ALPINE_IMAGE_DIGEST}\`" \
+            "" \
+            "## Docker image" \
+            "\`\`\`bash" \
+            "docker pull ghcr.io/${repo_lc}:${version_no_v}" \
+            "\`\`\`")
+
+          release_args=(
+            release create "${RELEASE_TAG}"
+            --repo "${GITHUB_REPOSITORY}"
+            --title "${RELEASE_TAG}"
+            --notes "${notes}"
+            --generate-notes
+          )
+          if [[ "${RELEASE_TAG}" == *-* ]]; then
+            release_args+=(--prerelease)
+          fi
+
+          gh "${release_args[@]}"
