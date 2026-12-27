@@ -102,8 +102,8 @@ TPROXY, REDIR, iptables, and automatic host mutation are outside v0.1.0.
 
 Pinned inputs are recorded in [`versions.env`](versions.env):
 
-- Mihomo `v1.19.29`
-- MetaCubeXD `v1.270.6`
+- Mihomo `v1.19.36`
+- MetaCubeXD `v1.281.1`
 
 The MetaCubeXD asset is downloaded from the official release and verified by
 SHA-256 during the image build. The base image and Alpine build image are
